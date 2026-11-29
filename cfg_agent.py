@@ -10,7 +10,7 @@ Examples:
   python cfg_agent.py sample.exe "What does the entry function do?"        # your own question
   python cfg_agent.py --verdict sample.exe "Look at 0x401000"              # question + verdict
   python cfg_agent.py --model 2 sample.exe "..."                           # model #2 from MODELS
-  python cfg_agent.py --compare sample.exe "..."                           # ask all 3 models
+  python cfg_agent.py --compare sample.exe "..."                           # ask every available model
   python cfg_agent.py --hex "55 8b ec 8b 45 08 5d c3" "What does this return?"
   python cfg_agent.py --hex "48 8b c1 48 03 c2 c3" --bits 64 "What does this return?"
   python cfg_agent.py --list-models
@@ -38,11 +38,16 @@ TRANSIENT = (RateLimitError, APITimeoutError, APIConnectionError, InternalServer
 
 # Free models with tool-calling support, tested against this tool (Nov 2026).
 # Free models come and go on OpenRouter; edit this list if one disappears.
+# Keep removed models in the list (and in REMOVED) so the numbers testers use stay the same.
 MODELS = [
     "nvidia/nemotron-3.5-super-vl:free",
-    "cohere/north-mini-code:free",
+    "cohere/north-mini-code:free",          # removed from OpenRouter on 2026-11-20
     "nvidia/nemotron-3.5-lightning:free",
+    "particle-ai/particle-1:free",          # added 2026-11-28 to replace model 2
 ]
+
+# Models OpenRouter no longer serves -> date removed. --compare skips them.
+REMOVED = {"cohere/north-mini-code:free": "2026-11-20"}
 
 
 def load_dotenv(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")):
@@ -59,7 +64,7 @@ def load_dotenv(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".
 
 
 def resolve_model(m):
-    """'1'..'3' pick from MODELS; anything else is used as an OpenRouter model ID."""
+    """'1'..'N' pick from MODELS; anything else is used as an OpenRouter model ID."""
     if m and m.isdigit() and 1 <= int(m) <= len(MODELS):
         return MODELS[int(m) - 1]
     return m or MODELS[0]
@@ -245,7 +250,7 @@ def main():
 
     if a.list_models:
         for k, m in enumerate(MODELS, 1):
-            print("%d  %s" % (k, m))
+            print("%d  %s%s" % (k, m, "  (removed from OpenRouter on %s)" % REMOVED[m] if m in REMOVED else ""))
         return
     if not os.environ.get("OPENROUTER_API_KEY"):
         p.error("no API key: put OPENROUTER_API_KEY=sk-or-... in .env (see .env.example) or export it")
@@ -304,16 +309,22 @@ def _main_run(a, q):
     verbose = not a.quiet
     if a.compare:
         failed = 0
-        for k, m in enumerate(MODELS, 1):
+        live = [(k, m) for k, m in enumerate(MODELS, 1) if m not in REMOVED]
+        for k, m in live:
             print("\n===== [%d] %s" % (k, m), flush=True)
             answer, status = ask(m, q, a.max_steps, verbose, need_verdict=a.verdict)
             failed += status is not None
             print(answer, flush=True)
             if status == "stop":
                 break
-        sys.exit(1 if failed == len(MODELS) or status == "stop" else 0)
+        sys.exit(1 if failed == len(live) or status == "stop" else 0)
 
     model = resolve_model(a.model)
+    if model in REMOVED:
+        print("ERROR: %s was removed from OpenRouter on %s. Set CFG_MODEL to another model "
+              "(see: python cfg_agent.py --list-models) or ask %s which one to test."
+              % (model, REMOVED[model], DEVELOPER), file=sys.stderr)
+        sys.exit(1)
     answer, status = ask(model, q, a.max_steps, verbose, need_verdict=a.verdict)
     if status is None:
         print(answer)

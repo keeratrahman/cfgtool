@@ -64,7 +64,7 @@ Open `.env` in a text editor and fill in **your key** and **your model number**:
 
 ```
 OPENROUTER_API_KEY=sk-or-v1-paste-your-key-here
-CFG_MODEL=2
+CFG_MODEL=4
 ```
 
 Model numbers:
@@ -72,8 +72,11 @@ Model numbers:
 | `CFG_MODEL` | Model |
 |---|---|
 | 1 | `nvidia/nemotron-3.5-super-vl:free` |
-| 2 | `cohere/north-mini-code:free` |
+| 2 | `cohere/north-mini-code:free` (**removed** from OpenRouter on Nov 20, 2026; don't use) |
 | 3 | `nvidia/nemotron-3.5-lightning:free` |
+| 4 | `particle-ai/particle-1:free` (added Nov 28, 2026 to replace model 2) |
+
+> **If you were testing model 2**, change `CFG_MODEL=2` to `CFG_MODEL=4` in your `.env`.
 
 That's it. Every question you ask now goes to your model, and the tool never switches to a different one.
 
@@ -262,9 +265,9 @@ python cfg_check.py raw.bin --bits 64 --base 0x140001000   # raw code needs --bi
 
 Each line in a `cfgtool_warnings.log` is tab-separated: date, model, file name, SHA-256, function address, warning. Match the SHA-256 to your copy of the sample and run `cfg_check.py` on it to reproduce. (Updated: see [Post-Midpoint Changes](#post-midpoint-changes) for the new version column and `--stack-trace`.)
 
-**Replacing a removed model:** edit the `MODELS` list at the top of `cfg_agent.py`. Pick a free model on [openrouter.ai/models](https://openrouter.ai/models) with **Tools** support. `xingchen-agi/xing4.0-29b-a4b:free` works but is slow.
+**Replacing a removed model:** add the new model to the end of the `MODELS` list at the top of `cfg_agent.py`, and add the old one to `REMOVED` (don't delete it, so model numbers stay the same). Pick a free model on [openrouter.ai/models](https://openrouter.ai/models) with **Tools** support. `xingchen-agi/xing4.0-29b-a4b:free` works but is slow.
 
-**Other options:** `--model N` (use a different model for one run), `--compare` (ask all three models), `--list-models`.
+**Other options:** `--model N` (use a different model for one run), `--compare` (ask every model that is still available), `--list-models`.
 
 ---
 
