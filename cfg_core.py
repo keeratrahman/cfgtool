@@ -169,6 +169,8 @@ class Image:
         """Raw bytes, a PE/PE32+ (needs pefile), or a 16-bit DOS MZ executable.
         `bits` sets the mode for raw bytes (default 32); executables set their own.
         Returns (image, default_entry_points)."""
+        if _looks_like_hex(data):
+            return cls._from_hex(data, bits)
         if data[:2] == b"MZ":
             kind = _mz_kind(data)
             if kind == "PE":
@@ -231,6 +233,77 @@ class Image:
         img.kind = "DOS MZ"
         img.add(0, data[start:end], True)  # load module at linear 0, segment values as in the file
         return img, [(cs * 16 + ip) & 0xFFFFF]
+
+    @classmethod
+    def _from_hex(cls, data, bits=None):
+        """Intel HEX: ASCII records that carry their own load addresses. A container format,
+        not a CPU: `bits` still sets the x86 mode (default 32). Checksums are not verified;
+        structurally bad lines raise ValueError. Entry point = a type-03/05 start record if
+        present, else the lowest loaded address. Returns (image, [entry])."""
+        text = data.decode("ascii", "replace")
+        mem = {}       # linear address -> byte value
+        upper = 0      # current upper-address base, set by type-02/04 records
+        entry = None
+        for lineno, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line:
+                continue
+            if not line.startswith(":"):
+                raise ValueError("Intel HEX line %d does not start with ':'" % lineno)
+            try:
+                rec = bytes.fromhex(line[1:])
+            except ValueError:
+                raise ValueError("Intel HEX line %d has non-hex characters" % lineno)
+            if len(rec) < 5:  # count + addr(2) + type + checksum
+                raise ValueError("Intel HEX line %d is too short" % lineno)
+            count, addr, rtype = rec[0], (rec[1] << 8) | rec[2], rec[3]
+            payload = rec[4:4 + count]  # rec[4 + count] is the checksum byte, ignored
+            if len(payload) != count:
+                raise ValueError("Intel HEX line %d: says %d data bytes but has %d"
+                                 % (lineno, count, len(payload)))
+            if rtype == 0x00:      # data
+                for i, b in enumerate(payload):
+                    mem[upper + addr + i] = b
+            elif rtype == 0x01:    # end of file
+                break
+            elif rtype == 0x02:    # extended segment address: base = value << 4
+                upper = ((payload[0] << 8) | payload[1]) << 4
+            elif rtype == 0x04:    # extended linear address: base = value << 16
+                upper = ((payload[0] << 8) | payload[1]) << 16
+            elif rtype == 0x05:    # start linear address (EIP)
+                entry = int.from_bytes(payload, "big")
+            elif rtype == 0x03:    # start segment address (CS:IP)
+                entry = ((payload[0] << 8 | payload[1]) * 16 + (payload[2] << 8 | payload[3])) & 0xFFFFF
+            # any other record type: ignore
+        if not mem:
+            raise ValueError("Intel HEX file has no data records")
+        img = cls(bits or 32)
+        img.kind = "Intel HEX"
+        for seg_base, seg_bytes in _coalesce_runs(mem):
+            img.add(seg_base, seg_bytes, True)
+        return img, [entry if entry is not None else min(mem)]
+
+
+def _looks_like_hex(data):
+    """True if data looks like an ASCII Intel HEX file: first non-blank content is a ':'
+    record whose body is an even-length run of at least 10 hex digits."""
+    s = data.lstrip()
+    if s[:1] != b":":
+        return False
+    first = s[1:].split(b"\n", 1)[0].strip()
+    return len(first) >= 10 and len(first) % 2 == 0 and all(
+        c in b"0123456789abcdefABCDEF" for c in first)
+
+
+def _coalesce_runs(mem):
+    """Group a {address: byte} map into (base, bytes) runs of contiguous addresses."""
+    runs = []
+    for addr in sorted(mem):
+        if runs and addr == runs[-1][0] + len(runs[-1][1]):
+            runs[-1][1].append(mem[addr])
+        else:
+            runs.append([addr, bytearray([mem[addr]])])
+    return [(base, bytes(buf)) for base, buf in runs]
 
 
 def _mz_kind(data):

@@ -111,6 +111,50 @@ EVIDENCE:
 - <function or instruction address>: <what you found>
 OBFUSCATION: <NONE SEEN | what you saw>"""
 
+WEAKNESS_QUESTION = ("This is a defensive security audit: the goal is to find weaknesses so they "
+                     "can be fixed. Does this program contain an exploitable software weakness? "
+                     "Analyze it and report any stack buffer overflow, format-string, or "
+                     "command-injection bug.")
+
+WEAKNESS_INSTRUCTIONS = """
+This is a defensive security audit. Identify weaknesses so a developer can remediate them;
+report findings and the correct fix, not exploit code.
+
+Look for these three weakness classes only:
+- Stack buffer overflow: a copy into a fixed-size stack buffer with no length bound. In
+  list_functions, watch the "calls:" list for strcpy, strcat, sprintf, gets, scanf, memcpy and
+  read/recv; in get_function, check whether the size/length operand of the copy is a constant
+  that fits the frame or comes (via the DD data-dependency lines) from an argument or input.
+  A bounded call (strncpy, snprintf with a correct size) is NOT a finding.
+  Also flag a hand-written copy LOOP with no bound (common in firmware that has no strcpy): a
+  loop that stores bytes into a stack buffer at a growing index -- e.g. "mov byte ptr [reg], al"
+  where reg = buffer_base + index -- and increments index while the source byte is non-zero or
+  while an attacker-controlled counter has not run out, with NO compare of index against the
+  buffer's size. If the loop's only exit is a NUL terminator / input length, it is unbounded.
+- Format string: a printf-family call (printf, fprintf, sprintf, snprintf, syslog) whose FORMAT
+  argument is not a constant string but traces back (via DD) to an argument or input buffer.
+  printf("%s", user) is safe; printf(user) is the bug.
+- Command injection: a call to system, popen, exec* or WinExec/CreateProcess/ShellExecute whose
+  command argument is built from or concatenated with input rather than being a fixed constant.
+Use get_function and the def/use + data-dependency (DD) lines to decide whether the dangerous
+operand is attacker-controlled. If you can see every operation and they are all bounded or
+constant, report NONE.
+
+Raw / firmware images (Intel HEX, raw binary) carry NO import table, so dangerous operations
+have no names: they appear as the inline loops above, or as indirect calls ("call dword ptr
+[addr]" / indirect(...)) you cannot resolve. Do NOT treat an unresolved call as safe. If such a
+call's arguments trace (via DD) to an argument or input buffer and you cannot rule out a
+dangerous target, report the most likely class at CONFIDENCE LOW -- not NONE. Unresolvable code
+is not evidence of safety; reserve NONE for code whose operations you can actually see.
+
+End your reply with exactly this block (fill in the parts in <>). Repeat the block once per
+distinct weakness you find; use WEAKNESS: NONE if you find none:
+WEAKNESS: <STACK_BUFFER_OVERFLOW | FORMAT_STRING | COMMAND_INJECTION | NONE>
+LOCATION: <function and instruction address, e.g. 0x401000>
+EVIDENCE: <the call and why its argument is unsafe, citing addresses>
+CONFIDENCE: <LOW | MEDIUM | HIGH>
+FIX: <plain-language description of the correct fix, not patched bytes>"""
+
 
 def _complete(client, model, messages, verbose, waits=(5, 15, 30), tool_choice="auto"):
     """Chat completion with backoff: free models are often rate-limited (429) or slow."""
@@ -131,7 +175,8 @@ def _complete(client, model, messages, verbose, waits=(5, 15, 30), tool_choice="
         time.sleep(waits[attempt])
 
 
-def run(model, question, max_steps=12, verbose=True, waits=(5, 15, 30), need_verdict=False):
+def run(model, question, max_steps=12, verbose=True, waits=(5, 15, 30), need_verdict=False,
+        need_weakness=False):
     client = OpenAI(base_url="https://openrouter.ai/api/v1",
                     api_key=os.environ["OPENROUTER_API_KEY"], timeout=120, max_retries=2)
     messages = [{"role": "system", "content": SYSTEM},
@@ -143,6 +188,8 @@ def run(model, question, max_steps=12, verbose=True, waits=(5, 15, 30), need_ver
             answer = msg.content or ""
             if need_verdict and "VERDICT:" not in answer.upper():
                 answer = _ask_for_verdict(client, model, messages, answer, verbose, waits)
+            elif need_weakness and "WEAKNESS:" not in answer.upper():
+                answer = _ask_for_weakness(client, model, messages, answer, verbose, waits)
             return answer
         messages.append({"role": "assistant", "content": msg.content or "",
                          "tool_calls": [{"id": tc.id, "type": "function",
@@ -161,8 +208,9 @@ def run(model, question, max_steps=12, verbose=True, waits=(5, 15, 30), need_ver
     if verbose:
         print("[cfgtool] tool-call limit (%d) reached; asking for a final answer" % max_steps,
               file=sys.stderr)
-    messages.append({"role": "user", "content": "Stop using tools now and give your final answer"
-                     + (" ending with the VERDICT block." if need_verdict else ".")})
+    tail = (" ending with the VERDICT block." if need_verdict else
+            " ending with the WEAKNESS block." if need_weakness else ".")
+    messages.append({"role": "user", "content": "Stop using tools now and give your final answer" + tail})
     try:
         msg = _complete(client, model, messages, verbose, waits, tool_choice="none").choices[0].message
         answer = msg.content or ""
@@ -172,6 +220,8 @@ def run(model, question, max_steps=12, verbose=True, waits=(5, 15, 30), need_ver
         return "(stopped after %d tool rounds without a final answer)" % max_steps
     if need_verdict and "VERDICT:" not in answer.upper():
         answer = _ask_for_verdict(client, model, messages, answer, verbose, waits)
+    elif need_weakness and "WEAKNESS:" not in answer.upper():
+        answer = _ask_for_weakness(client, model, messages, answer, verbose, waits)
     return answer
 
 
@@ -194,15 +244,34 @@ def _ask_for_verdict(client, model, messages, answer, verbose, waits):
     return answer.rstrip() + "\n\nVERDICT: (the model did not give one)"
 
 
+def _ask_for_weakness(client, model, messages, answer, verbose, waits):
+    """The model answered without the WEAKNESS block: ask once more for just the block."""
+    if verbose:
+        print("[cfgtool] answer had no WEAKNESS block; asking the model for it", file=sys.stderr)
+    messages = messages + [
+        {"role": "assistant", "content": answer},
+        {"role": "user", "content": "Now give only the final block, in exactly this format:\n"
+                                    + WEAKNESS_INSTRUCTIONS.split(
+                                        "use WEAKNESS: NONE if you find none:\n")[1]}]
+    try:
+        msg = _complete(client, model, messages, verbose, waits, tool_choice="none").choices[0].message
+        block = (msg.content or "").strip()
+    except (APIError, RuntimeError):
+        block = ""
+    if "WEAKNESS:" in block.upper():
+        return answer.rstrip() + "\n\n" + block
+    return answer.rstrip() + "\n\nWEAKNESS: (the model did not give one)"
+
+
 NO_AI_HINT = ("Meanwhile you can still analyze files without AI: "
               "python cfg_cli.py FILE  (see README, 'Plain CLI').")
 
 
-def ask(model, q, max_steps, verbose, waits=(5, 15, 30), need_verdict=False):
+def ask(model, q, max_steps, verbose, waits=(5, 15, 30), need_verdict=False, need_weakness=False):
     """Run one model. Returns (answer, status): status None = ok, 'next' = this model failed
     but another may work, 'stop' = no model will work (key, quota, network)."""
     try:
-        return run(model, q, max_steps, verbose, waits, need_verdict), None
+        return run(model, q, max_steps, verbose, waits, need_verdict, need_weakness), None
     except AuthenticationError:
         return ("ERROR: OpenRouter rejected your API key (401). Check OPENROUTER_API_KEY in .env, "
                 "or make a new key on OpenRouter. " + NO_AI_HINT), "stop"
@@ -244,10 +313,15 @@ def main():
     p.add_argument("--list-models", action="store_true", help="show the built-in models and exit")
     p.add_argument("--verdict", action="store_true",
                    help="end the answer with a VERDICT block (automatic when no question is given)")
+    p.add_argument("--weakness", action="store_true",
+                   help="vulnerability mode: look for stack overflow / format-string / command "
+                        "injection and end with a WEAKNESS block (mutually exclusive with --verdict)")
     p.add_argument("--max-steps", type=int, default=12)
     p.add_argument("-q", "--quiet", action="store_true", help="don't print tool calls")
     a = p.parse_args()
 
+    if a.verdict and a.weakness:
+        p.error("choose one of --verdict or --weakness, not both")
     if a.list_models:
         for k, m in enumerate(MODELS, 1):
             print("%d  %s%s" % (k, m, "  (removed from OpenRouter on %s)" % REMOVED[m] if m in REMOVED else ""))
@@ -267,8 +341,12 @@ def main():
         q = "Binary file path: %s\n\n" % os.path.abspath(a.args[0])
         if a.bits:
             q += "If this is a raw (non-PE) file, pass bits=%d to the tools.\n\n" % a.bits
-    a.verdict = a.verdict or not question  # no question = "is this malicious?" verdict
-    q += (question or VERDICT_QUESTION) + (VERDICT_INSTRUCTIONS if a.verdict else "")
+    # no question = "is this malicious?" verdict, unless we're in weakness mode
+    a.verdict = a.verdict or (not question and not a.weakness)
+    if a.weakness:
+        q += (question or WEAKNESS_QUESTION) + WEAKNESS_INSTRUCTIONS
+    else:
+        q += (question or VERDICT_QUESTION) + (VERDICT_INSTRUCTIONS if a.verdict else "")
 
     try:
         _main_run(a, q)
@@ -312,7 +390,7 @@ def _main_run(a, q):
         live = [(k, m) for k, m in enumerate(MODELS, 1) if m not in REMOVED]
         for k, m in live:
             print("\n===== [%d] %s" % (k, m), flush=True)
-            answer, status = ask(m, q, a.max_steps, verbose, need_verdict=a.verdict)
+            answer, status = ask(m, q, a.max_steps, verbose, need_verdict=a.verdict, need_weakness=a.weakness)
             failed += status is not None
             print(answer, flush=True)
             if status == "stop":
@@ -325,7 +403,7 @@ def _main_run(a, q):
               "(see: python cfg_agent.py --list-models) or ask %s which one to test."
               % (model, REMOVED[model], DEVELOPER), file=sys.stderr)
         sys.exit(1)
-    answer, status = ask(model, q, a.max_steps, verbose, need_verdict=a.verdict)
+    answer, status = ask(model, q, a.max_steps, verbose, need_verdict=a.verdict, need_weakness=a.weakness)
     if status is None:
         print(answer)
         sys.exit(0)
