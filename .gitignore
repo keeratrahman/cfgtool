@@ -6,3 +6,6 @@ venv/
 cfgtool_warnings.log
 cfgtool_errors.log
 .DS_Store
+samples/*.exe
+samples/*.hex
+samples/*.o

@@ -346,9 +346,19 @@ CPU: the code is still x86, and `--bits` applies as usual (default 32).
 
 ### Step 3 — Vulnerable sample programs
 
-Vulnerable/fixed pairs modelled on industrial software (e.g. a simulated "valve control"
-routine), built with mingw-w64. The stack-overflow pair is done; format-string and a
-network-facing command-injection pair are still to come.
+Vulnerable/fixed pairs modelled on industrial software, built with mingw-w64 from
+`samples/`. Each has an intentionally-vulnerable build and a fixed counterpart, and each
+`.c` carries a header marking it simulated and educational. All four are built; model
+testing is partly done (the rest is waiting on the daily free-model quota — see the status
+table below).
+
+- **`valve_ctrl`** — stack buffer overflow (CWE-121), PE, detected by the named `strcpy`.
+- **`valve_fw`** — the same overflow as firmware: freestanding, no libc, built straight to
+  Intel HEX, detected **structurally** from an unbounded copy loop (no symbols). See the
+  HEX hiccup below.
+- **`log_telemetry`** — format string (CWE-134), PE, using the named `wnsprintfA`.
+- **`handle_telemetry_packet`** — OS command injection (CWE-78), PE, **network-facing**:
+  the command packet arrives over a UDP socket (`recv`) and the input flows into `system`.
 
 **The HEX hiccup (and the fix).** The first samples were compiled to a Windows PE and then
 converted to `.hex` with `objcopy`. Weakness mode found the overflow in the `.exe`
@@ -370,3 +380,18 @@ tool had to work on it. The workaround was twofold:
 With both, weakness mode correctly flags the overflow in the firmware `.hex` from
 structure alone, and reports NONE on the bounded (fixed) build. The before/after runs are
 recorded in `samples/evidence/`.
+
+**Sample status.** Runs recorded in `samples/evidence/` (verbatim model output + metrics).
+"Structurally confirmed" means the expected result was verified by static inspection and
+only awaits a model run to record on paper (the daily free-model quota ran out).
+
+| Sample | Class | Vulnerable run | Fixed run |
+|---|---|---|---|
+| `valve_ctrl` (PE) | stack overflow | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
+| `valve_fw` (HEX) | stack overflow (structural) | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
+| `log_telemetry` (PE) | format string | ✅ `FORMAT_STRING` | ⏳ pending (confirmed `NONE`) |
+| `handle_telemetry_packet` (PE) | command injection | ⏳ pending (confirmed `COMMAND_INJECTION`) | ⏳ pending (confirmed `NONE`) |
+
+Still to come: run the three pending cases after the quota resets, then **step 4
+(stretch)** — prompt-injection resistance for file-controlled strings (import/DLL/file
+names) before they reach the model.

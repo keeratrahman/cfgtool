@@ -31,9 +31,15 @@ FW_HEXS := $(FW_SRCS:.c=.hex)
 
 all: $(PE_EXES) $(PE_HEXS) $(FW_HEXS)
 
+# Extra link libraries, per target. log_telemetry uses wnsprintfA from shlwapi.
+LDLIBS :=
+log_telemetry_vuln.exe log_telemetry_fixed.exe: LDLIBS := -lshlwapi
+handle_telemetry_packet_vuln.exe: LDLIBS := -lshlwapi -lws2_32
+handle_telemetry_packet_fixed.exe: LDLIBS := -lws2_32
+
 # --- PE (Windows) samples: .exe then .hex from the .exe ---
 $(PE_EXES): %.exe: %.c
-	$(CC) $(PE_CFLAGS) -o $@ $<
+	$(CC) $(PE_CFLAGS) -o $@ $< $(LDLIBS)
 
 $(PE_HEXS): %.hex: %.exe
 	$(OBJCOPY) -O ihex $< $@

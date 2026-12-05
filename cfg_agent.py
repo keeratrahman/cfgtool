@@ -131,9 +131,11 @@ Look for these three weakness classes only:
   where reg = buffer_base + index -- and increments index while the source byte is non-zero or
   while an attacker-controlled counter has not run out, with NO compare of index against the
   buffer's size. If the loop's only exit is a NUL terminator / input length, it is unbounded.
-- Format string: a printf-family call (printf, fprintf, sprintf, snprintf, syslog) whose FORMAT
-  argument is not a constant string but traces back (via DD) to an argument or input buffer.
-  printf("%s", user) is safe; printf(user) is the bug.
+- Format string: a printf-family call (printf, fprintf, sprintf, snprintf, syslog, and the
+  Windows APIs wsprintfA/wnsprintfA) whose FORMAT argument is not a constant string but traces
+  back (via DD) to an argument or input buffer. printf("%s", user) is safe; printf(user) is the
+  bug. For wsprintf/wnsprintf the format is the argument AFTER the destination (and, for
+  wnsprintf, after the count): a non-constant format there is the bug.
 - Command injection: a call to system, popen, exec* or WinExec/CreateProcess/ShellExecute whose
   command argument is built from or concatenated with input rather than being a fixed constant.
 Use get_function and the def/use + data-dependency (DD) lines to decide whether the dangerous
