@@ -103,6 +103,26 @@ How to decide:
   SUSPICIOUS just because it is small or because you cannot rule everything out.
 - If the real code is hidden, that is NOT evidence that the file is clean: answer UNSURE or
   SUSPICIOUS, not CLEAN.
+- A Windows API on its own is not evidence: ordinary programs allocate memory, open files and
+  load DLLs too. What matters is how it is used (e.g. memory made executable and then jumped
+  into, writes into another process, a decoded buffer that is then run).
+- A bug or security vulnerability (e.g. a missing bounds check) is not malicious code by
+  itself. Mention it, but the verdict is about whether harmful code was put in.
+- You have a limited number of tool calls. Inspect the most suspicious functions first, don't
+  repeat a call with the same arguments, and answer once you have enough evidence.
+
+What the verdict words mean (use them this way, whatever your own habits are):
+- MALICIOUS: you found code that does something harmful and can cite its addresses.
+- SUSPICIOUS: you found signs of hidden or harmful behaviour but could not confirm what it does.
+- CLEAN: you looked at the code that runs and it only does what an ordinary program does.
+- UNSURE: you could not see enough of the real code to decide (hidden, encrypted, or the
+  tools failed).
+CONFIDENCE: HIGH only if you inspected the relevant functions yourself and the evidence
+clearly points one way; LOW if you saw little of the code or ran out of tool calls.
+EVIDENCE: use only addresses that appeared in tool output you received; never guess one.
+For CLEAN, list the functions you checked and why they look normal.
+Write the block as plain text: no code fence, table or bold, exactly one of the listed words
+on the VERDICT and CONFIDENCE lines, and nothing after the block.
 
 End your reply with exactly this block (fill in the parts in <>):
 VERDICT: <MALICIOUS | SUSPICIOUS | CLEAN | UNSURE>
