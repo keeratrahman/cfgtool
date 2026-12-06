@@ -9,3 +9,5 @@ cfgtool_errors.log
 samples/*.exe
 samples/*.hex
 samples/*.o
+demo/
+.vscode/

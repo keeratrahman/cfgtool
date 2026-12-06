@@ -1,5 +1,12 @@
 # Evidence — Sample 5: Command Injection + Stack Overflow in an ELF object (`dispatch_ground_cmd`)
 
+**Summary.** The ELF counterpart of Sample 4, exercising the new ELF-object loader on a
+ground-station command dispatcher. Because its vulnerable build assembles the shell command
+with an unbounded `sprintf`, it is realistically two bugs at once — a stack overflow *and* a
+command injection — and weakness mode reported **both** from one `recv` source; the fixed
+build returned `NONE`. The point beyond Sample 4 is the file format: the same name-based
+detection works on an ELF object, with no change to the analyzer.
+
 **Weakness classes:** OS command injection (CWE-78) **and** stack buffer overflow
 (CWE-121). The vulnerable build trips **both at once** — see "Two bugs, on purpose" below.
 **File format:** 32-bit x86 **ELF relocatable object** (`.o`) — the format used across

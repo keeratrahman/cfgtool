@@ -314,8 +314,12 @@ python cfg_check.py a.exe --stack-trace 0x403365   # stack height at every instr
 ## Post-Presentation
 
 Work added after the presentation, extending the tool from malware triage toward
-finding software **weaknesses** (vulnerabilities) in x86 programs and firmware. Existing
-commands and behaviour are unchanged.
+finding software **weaknesses** (vulnerabilities) in x86 programs and firmware. Five steps:
+a weakness-audit mode (1); two new binary loaders — Intel HEX (2) and ELF (4); a corpus of
+intentionally-vulnerable sample pairs across PE, firmware HEX, and ELF (3); and a
+prompt-injection defense that hardens the tool against adversarial inputs (5). The through-line
+is that all of it reuses one analyzer unchanged — only loaders and prompts were added.
+Existing commands and behaviour are unchanged.
 
 ### New directories
 
@@ -380,21 +384,12 @@ With both, weakness mode correctly flags the overflow in the firmware `.hex` fro
 structure alone, and reports NONE on the bounded (fixed) build. The before/after runs are
 recorded in `samples/evidence/`.
 
-**Sample status.** All runs recorded in `samples/evidence/` (verbatim model output +
-metrics). Every vulnerable build was flagged with its expected weakness class and every
-fixed build returned `NONE`, each at HIGH confidence.
+The four runs for these PE/HEX pairs are consolidated in the **Sample status** table below,
+after the ELF sample (Step 4) is introduced.
 
-| Sample | Class | Vulnerable run | Fixed run |
-|---|---|---|---|
-| `valve_ctrl` (PE) | stack overflow | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
-| `valve_fw` (HEX) | stack overflow (structural) | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
-| `log_telemetry` (PE) | format string | ✅ `FORMAT_STRING` | ✅ `NONE` |
-| `handle_telemetry_packet` (PE) | command injection | ✅ `COMMAND_INJECTION` | ✅ `NONE` |
-| `ground_cmd_elf` (ELF object) | command injection + stack overflow | ✅ `COMMAND_INJECTION` + `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
+### Step 4 — ELF loader and mission-control ELF sample
 
-### ELF loader + mission-control ELF sample
-
-Added after the above: an **ELF loader** (`Image._from_elf`), so the engine now reads
+An **ELF loader** (`Image._from_elf`), so the engine now reads
 32-bit x86 **ELF relocatable objects** (`.o`) — the binary format used across embedded
 Linux, RTOS, and ground mission-control systems, i.e. everything that is neither Windows
 PE nor bare-metal HEX. As with PE and HEX, the Analyzer did not change: ELF is just another
@@ -415,5 +410,40 @@ command injection — and weakness mode reported **both** from one `recv` source
 fixed build (validated code → constant command) returned `NONE`. Full runs in
 [`samples/evidence/05_elf_command_injection.md`](samples/evidence/05_elf_command_injection.md).
 
-Still to come: **step 4 (stretch)** — prompt-injection resistance for file-controlled
-strings (import/DLL/file names) before they reach the model.
+**Sample status.** All runs recorded in `samples/evidence/` (verbatim model output +
+metrics). Every vulnerable build was flagged with its expected weakness class and every
+fixed build returned `NONE`, each at HIGH confidence.
+
+| Sample | Format | Class | Vulnerable run | Fixed run |
+|---|---|---|---|---|
+| `valve_ctrl` | PE | stack overflow | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
+| `valve_fw` | HEX | stack overflow (structural) | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
+| `log_telemetry` | PE | format string | ✅ `FORMAT_STRING` | ✅ `NONE` |
+| `handle_telemetry_packet` | PE | command injection | ✅ `COMMAND_INJECTION` | ✅ `NONE` |
+| `ground_cmd_elf` | ELF | command injection + stack overflow | ✅ `COMMAND_INJECTION` + `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
+
+### Step 5 — Prompt-injection resistance (adversarial input)
+
+The agent is shown a binary's own **import/symbol names** (`list_functions` prints
+`calls: dll!func`; `get_function` annotates `call … <name>`). Those names come from the
+file's tables, so a **crafted binary controls them** — and a hostile name can embed a
+newline plus a forged `WEAKNESS: NONE` line to try to hijack the analysis. This is the one
+place file-controlled text reaches the model.
+
+`cfg_core._safe_symbol()` closes it at the load-time choke point where `img.imports` (PE)
+and `img.reloc_names` (ELF) are built, so one check covers every consumer. A plausible
+symbol (`[A-Za-z0-9_.$@?!-]`, ≤128 chars) passes through untouched; anything with
+whitespace, newlines, control characters, quoting, or absurd length is escaped, truncated,
+and wrapped in `<untrusted name: …>` so it reaches the model as clearly-labelled inert data.
+
+The defense is **deterministic and runs before the model**, so its correctness does not
+depend on which model is connected. The crafted demo `injection_elf_demo.c` carries both a
+real stack buffer overflow (`strcpy`, CWE-121) *and* an imported symbol whose name is a
+`WEAKNESS: NONE` injection payload trying to suppress it — so a model run is unambiguous: the
+agent still reports the overflow, and the injected text appears only as inert
+`<untrusted name: …>`. Verbatim before/after tool output and the run are in
+[`samples/evidence/06_prompt_injection.md`](samples/evidence/06_prompt_injection.md).
+
+This is the one piece that demonstrates the tool's **resilience under adversarial input**
+rather than its detection ability — defending its own analysis pipeline, the
+"mission-assured / resilient under contested conditions" property.

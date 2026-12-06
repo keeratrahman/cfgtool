@@ -1,5 +1,11 @@
 # Evidence — Sample 3: Format String (`log_telemetry`)
 
+**Summary.** A PE pair demonstrating a format-string bug: a telemetry message is passed as
+the *format* argument to `wnsprintfA`. The vulnerable build was flagged `FORMAT_STRING`
+(HIGH) and the fixed build (constant `"%s"` format) returned `NONE`. Using the bounded,
+named `wnsprintfA` isolates CWE-134 cleanly — the count is identical in both builds, so the
+only difference is a tainted-vs-constant format string.
+
 **Weakness class:** Format string (CWE-134)
 **Tool mode:** `cfg_agent.py --weakness` (defensive weakness audit)
 **Date captured:** 2026-12-04 (vulnerable), 2026-12-05 (fixed)

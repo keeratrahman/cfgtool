@@ -18,6 +18,7 @@ Supported inputs:
 from __future__ import annotations
 
 import json
+import re
 import struct
 
 from capstone import (CS_ARCH_X86, CS_AC_READ, CS_AC_WRITE, CS_GRP_CALL,
@@ -38,6 +39,25 @@ _NORETURN_APIS = {
     "__std_terminate", "_invalid_parameter_noinfo_noreturn", "_cxxthrowexception",
     "longjmp", "_longjmp", "__report_gsfailure", "__report_rangecheckfailure",
 }
+
+# Import/symbol names are read from the binary's own tables, so a crafted file
+# controls them -- and those names are fed to the AI agent (list_functions,
+# get_function). A name that is not a plausible symbol (whitespace, newlines,
+# control characters, quoting -- the raw material of a forged instruction -- or an
+# absurd length) is escaped, truncated and wrapped, so it reaches the model as
+# inert, clearly-labelled data rather than as text it might obey. This is the
+# tool's own prompt-injection defense. See samples/evidence/06_prompt_injection.md.
+_PLAUSIBLE_SYMBOL = re.compile(r"\A[A-Za-z0-9_.$@?!-]{1,128}\Z")
+
+
+def _safe_symbol(name):
+    """Neutralize a file-controlled import/symbol name before it reaches the model."""
+    if _PLAUSIBLE_SYMBOL.match(name):
+        return name
+    shown = name.encode("unicode_escape").decode("ascii")
+    if len(shown) > 64:
+        shown = shown[:64] + "..."
+    return "<untrusted name: %s>" % shown
 
 
 _COMPLEX = object()  # marker: stack effect depends on state (see Analyzer._fixed_effect)
@@ -217,7 +237,7 @@ class Image:
                 dll = dll[:-4]
             for imp in entry.imports:
                 fn = imp.name.decode(errors="replace") if imp.name else "ord%d" % imp.ordinal
-                img.imports[imp.address] = "%s!%s" % (dll, fn)
+                img.imports[imp.address] = "%s!%s" % (_safe_symbol(dll), _safe_symbol(fn))
         return img, [ib + pe.OPTIONAL_HEADER.AddressOfEntryPoint]
 
     @classmethod
@@ -384,7 +404,7 @@ class Image:
                     val = (S + A) if rtype == 1 else (S + A - P)  # abs vs PC-relative
                     tgt["buf"][r_offset:r_offset + 4] = (val & 0xFFFFFFFF).to_bytes(4, "little")
                 elif sym["shndx"] == 0 and rtype in (2, 4) and sym["name"]:  # undefined call
-                    img.reloc_names[P] = "elf!" + sym["name"]
+                    img.reloc_names[P] = "elf!" + _safe_symbol(sym["name"])
 
         for idx in sorted(loaded):
             seg = loaded[idx]

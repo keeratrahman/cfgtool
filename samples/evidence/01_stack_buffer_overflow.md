@@ -1,5 +1,11 @@
 # Evidence — Sample 1: Stack Buffer Overflow (`valve_ctrl`)
 
+**Summary.** Weakness mode run on a PE pair whose valve-control command parser copies a
+packet operand into a fixed stack buffer. The vulnerable build (`strcpy`) was flagged
+`STACK_BUFFER_OVERFLOW` at HIGH confidence; the fixed build (bounded `snprintf`) returned
+`NONE`. Detection is name-based — the dangerous call is visible by name through the PE
+import table.
+
 **Weakness class:** Stack buffer overflow (CWE-121)
 **Tool mode:** `cfg_agent.py --weakness` (defensive weakness audit)
 **Date captured:** 2026-12-04

@@ -1,5 +1,11 @@
 # Evidence — Sample 4: OS Command Injection, network-facing (`handle_telemetry_packet`)
 
+**Summary.** A network-facing PE pair: a command packet arrives over a UDP socket (`recv`)
+and flows into `system`. The vulnerable build was flagged `COMMAND_INJECTION` (HIGH) by
+taint-tracing `recv → wnsprintfA → system`; the fixed build (validated code → constant
+command) returned `NONE`. Both builds hit the *same* `system` sink — only the vulnerable one
+lets attacker bytes reach its argument, which is exactly what the model distinguished.
+
 **Weakness class:** OS command injection (CWE-78)
 **Tool mode:** `cfg_agent.py --weakness` (defensive weakness audit)
 **Date built:** 2026-12-04 · **Date captured:** 2026-12-05

@@ -1,5 +1,11 @@
 # Evidence — Sample 2: Stack Buffer Overflow in Firmware-style Intel HEX (`valve_apply`)
 
+**Summary.** The firmware version of Sample 1: the same overflow built as a freestanding
+Intel HEX image with no symbols, so detection has to be **structural** rather than
+name-based. Weakness mode flagged the vulnerable build's unbounded copy loop as
+`STACK_BUFFER_OVERFLOW` and returned `NONE` on the bounded build — proving the tool works on
+the raw firmware format, not just symbol-rich PEs.
+
 **Weakness class:** Stack buffer overflow (CWE-121), detected **structurally** (no symbols)
 **Container format:** Intel HEX — the format embedded / industrial firmware ships in
 **Tool mode:** `cfg_agent.py --weakness` (defensive weakness audit)
