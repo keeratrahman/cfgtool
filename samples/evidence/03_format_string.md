@@ -2,11 +2,10 @@
 
 **Weakness class:** Format string (CWE-134)
 **Tool mode:** `cfg_agent.py --weakness` (defensive weakness audit)
-**Date captured:** 2026-12-04
+**Date captured:** 2026-12-04 (vulnerable), 2026-12-05 (fixed)
 **Model:** default model 1 — `nvidia/nemotron-3.5-super-vl:free` (no `--model` given)
-**Status:** vulnerable run **complete and correct**; fixed run **pending re-run** (daily
-free-model quota was exhausted mid-run — see below), but the fixed build is **structurally
-confirmed `NONE`** by static inspection.
+**Status:** **complete** — both runs captured. Vulnerable → `FORMAT_STRING` (HIGH),
+fixed → `NONE` (HIGH). Both verdicts match ground truth.
 
 > These samples are **intentionally vulnerable, for education only** — a simulated,
 > made-up mission-control "telemetry logger", not real software. See the header
@@ -45,7 +44,7 @@ from any buffer-overflow concern — the count (`0x100`) is identical in both bu
 | Run | Verdict | Confidence | Tool calls | Tool output (chars) | Correct? |
 |---|---|---|---|---|---|
 | Vulnerable | `FORMAT_STRING` | HIGH | 8 (1 list + 7 get) | ~19,886 | ✅ yes |
-| Fixed | *(pending re-run)* | — | — | — | ⏳ quota hit; structurally confirmed `NONE` |
+| Fixed | `NONE` | HIGH | 10 (1 list + 9 get) | ~35,906 | ✅ yes |
 
 ---
 
@@ -97,37 +96,59 @@ format specifiers.
 
 ---
 
-## Run 2 — fixed build (pending re-run)
+## Run 2 — fixed build (complete)
 
 **Command**
 ```
 python cfg_agent.py --weakness samples/log_telemetry_fixed.exe
 ```
 
-The run reached the OpenRouter **daily free-model limit** before producing a verdict:
+**Tool-call trace (stderr)** — 1× `list_functions` + 9× `get_function`
+(`0x4014b0` log_telemetry, then the CRT printf wrappers `0x402750, 0x4027d0, 0x402790,
+0x401780, 0x402720`, the entry `0x401930` and `0x4014f6`, and `0x4024c0`). The model
+explored more functions than the vulnerable run — the usual pattern when there is no
+dangerous-named finding to home in on, so it sweeps the CRT to rule each one out.
 
+**Model output (verbatim)**
 ```
-[retry] RateLimitError: Error code: 429 - Rate limit exceeded: free-models-per-day ...
-ERROR: your OpenRouter account hit its daily limit for free models. It resets daily.
+Based on my analysis of all 45 functions in this 32-bit PE binary, I examined every
+potentially dangerous operation:
+
+**Stack buffer overflow check:**
+- `0x4014b0` calls `wnsprintfA` at `0x4014de` with a stack buffer `ebp-0x100` (256 bytes).
+  The count argument is set to `0x100` at `0x4014c8`, and the format string is the constant
+  at `0x404000`. This is bounded — `wnsprintfA` will not write more than 255 chars + NUL
+  into the 256-byte buffer. **Safe.**
+- `0x401930` uses `memcpy` at `0x401a31`, `0x401a95`, `0x401b6d`, `0x401bbf` with explicit
+  constant sizes (1, 2, 4 bytes). All bounded. **Safe.**
+- No `strcpy`, `strcat`, `gets`, `scanf`, or unbounded hand-written copy loops found.
+
+**Format string check:**
+- `wnsprintfA` at `0x4014de` uses format from constant address `0x404000` — not
+  user-controlled. **Safe.**
+- `__stdio_common_vfprintf` calls in `0x402750`/`0x402790`/`0x401780` use a format string
+  from global `0x403018` (loaded by `0x4027d0`) — a constant, not user input. **Safe.**
+
+**Command injection check:**
+- No calls to `system`, `popen`, `exec*`, `WinExec`, `CreateProcess`, or `ShellExecute`
+  found anywhere in the binary. The only process-affecting calls are `VirtualProtect` and
+  `abort`. **Safe.**
+
+WEAKNESS: NONE
+LOCATION: N/A
+EVIDENCE: All potentially dangerous calls are bounded or use constant format strings:
+wnsprintfA at 0x4014de uses count 0x100 into a 0x100-byte stack buffer with format from
+constant 0x404000; memcpy calls at 0x401a31/0x401a95/0x401b6d/0x401bbf use fixed sizes
+1/4/2 bytes; __stdio_common_vfprintf calls use format from global 0x403018 (constant); no
+system/popen/exec/WinExec/CreateProcess/ShellExecute calls exist.
+CONFIDENCE: HIGH
+FIX: No fix needed — no weaknesses of the three requested classes were found.
 ```
 
-This is an account quota (50 requests/day, shared across all free models, resets midnight
-UTC), not a tool error — the fixed build simply explored many CRT functions (the usual
-pattern when there is no dangerous-named finding to home in on) and ran out of budget.
-**Re-run after the quota resets to capture the verdict.**
-
-**Structural confirmation that the fixed build is `NONE`.** The argument setup for the
-`wnsprintfA` call in `log_telemetry` (`0x4014b0`), read statically:
-
-```
-0x4014c0  mov dword ptr [esp + 8], 0x404000   ; format arg = constant "%s" in .rdata
-0x4014bc  mov dword ptr [esp + 0xc], eax       ; eax = [ebp+8] = msg, passed as a plain arg
-0x4014c8  mov dword ptr [esp + 4], 0x100       ; count (bounded)
-```
-
-The format argument (`[esp+8]`) is the **constant** `0x404000`, with the user input moved
-to `[esp+0xc]` as an ordinary argument. There is no tainted format string and no overflow,
-so the expected verdict is `NONE`.
+The model found the same `wnsprintfA` call at `0x4014de` but, unlike the vulnerable build,
+read its format argument as the **constant** `0x404000` (the `"%s"` literal), with the user
+input demoted to an ordinary trailing argument. Same bounded count (`0x100`), no tainted
+format string → `NONE`.
 
 ---
 
@@ -135,6 +156,7 @@ so the expected verdict is `NONE`.
 
 On the vulnerable build, weakness mode produced a HIGH-confidence **format string** finding,
 correctly identifying `wnsprintfA`'s format argument as attacker-controlled and tracing it
-to `argv[1]` through the caller, while noting the call is bounded (not an overflow). The
-fixed build is structurally confirmed to pass a constant format string and awaits one model
-run (quota permitting) to record the `NONE` verdict.
+to `argv[1]` through the caller, while noting the call is bounded (not an overflow). On the
+fixed build — the *same* bounded `wnsprintfA` call, differing only in that the format is the
+constant `"%s"` — it returned a HIGH-confidence `NONE`. The pair cleanly isolates CWE-134:
+the only variable between the two verdicts is constant-vs-tainted format.

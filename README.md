@@ -348,9 +348,8 @@ CPU: the code is still x86, and `--bits` applies as usual (default 32).
 
 Vulnerable/fixed pairs modelled on industrial software, built with mingw-w64 from
 `samples/`. Each has an intentionally-vulnerable build and a fixed counterpart, and each
-`.c` carries a header marking it simulated and educational. All four are built; model
-testing is partly done (the rest is waiting on the daily free-model quota — see the status
-table below).
+`.c` carries a header marking it simulated and educational. All four are built and all
+eight runs (vulnerable + fixed for each) are recorded — see the status table below.
 
 - **`valve_ctrl`** — stack buffer overflow (CWE-121), PE, detected by the named `strcpy`.
 - **`valve_fw`** — the same overflow as firmware: freestanding, no libc, built straight to
@@ -381,17 +380,40 @@ With both, weakness mode correctly flags the overflow in the firmware `.hex` fro
 structure alone, and reports NONE on the bounded (fixed) build. The before/after runs are
 recorded in `samples/evidence/`.
 
-**Sample status.** Runs recorded in `samples/evidence/` (verbatim model output + metrics).
-"Structurally confirmed" means the expected result was verified by static inspection and
-only awaits a model run to record on paper (the daily free-model quota ran out).
+**Sample status.** All runs recorded in `samples/evidence/` (verbatim model output +
+metrics). Every vulnerable build was flagged with its expected weakness class and every
+fixed build returned `NONE`, each at HIGH confidence.
 
 | Sample | Class | Vulnerable run | Fixed run |
 |---|---|---|---|
 | `valve_ctrl` (PE) | stack overflow | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
 | `valve_fw` (HEX) | stack overflow (structural) | ✅ `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
-| `log_telemetry` (PE) | format string | ✅ `FORMAT_STRING` | ⏳ pending (confirmed `NONE`) |
-| `handle_telemetry_packet` (PE) | command injection | ⏳ pending (confirmed `COMMAND_INJECTION`) | ⏳ pending (confirmed `NONE`) |
+| `log_telemetry` (PE) | format string | ✅ `FORMAT_STRING` | ✅ `NONE` |
+| `handle_telemetry_packet` (PE) | command injection | ✅ `COMMAND_INJECTION` | ✅ `NONE` |
+| `ground_cmd_elf` (ELF object) | command injection + stack overflow | ✅ `COMMAND_INJECTION` + `STACK_BUFFER_OVERFLOW` | ✅ `NONE` |
 
-Still to come: run the three pending cases after the quota resets, then **step 4
-(stretch)** — prompt-injection resistance for file-controlled strings (import/DLL/file
-names) before they reach the model.
+### ELF loader + mission-control ELF sample
+
+Added after the above: an **ELF loader** (`Image._from_elf`), so the engine now reads
+32-bit x86 **ELF relocatable objects** (`.o`) — the binary format used across embedded
+Linux, RTOS, and ground mission-control systems, i.e. everything that is neither Windows
+PE nor bare-metal HEX. As with PE and HEX, the Analyzer did not change: ELF is just another
+container holding the same x86 code (raw → PE → HEX → ELF, four loaders, one analyzer).
+
+The one ELF-specific wrinkle is name recovery. A PE names imports through its import table;
+an ELF *object* has none, but each external `call` carries a **relocation** on its
+displacement naming the symbol. The loader recovers those into `img.reloc_names`, so
+`recv` / `sprintf` / `system` resolve as `elf!recv` / `elf!sprintf` / `elf!system` —
+name-based detection, like a PE. Relocations against symbols *defined inside* the object are
+applied like a linker would, so intra-object calls become real CFG edges.
+
+The sample is **`ground_cmd_elf`** (`*_elf_*.c`, built with `clang` — no new toolchain): a
+simulated ground-station command dispatcher whose command packet arrives over the uplink
+(`recv`). Its vulnerable build uses an **unbounded `sprintf`** to assemble the shell
+command, so it is realistically **two** bugs at once — a stack buffer overflow *and* a
+command injection — and weakness mode reported **both** from one `recv` source, while the
+fixed build (validated code → constant command) returned `NONE`. Full runs in
+[`samples/evidence/05_elf_command_injection.md`](samples/evidence/05_elf_command_injection.md).
+
+Still to come: **step 4 (stretch)** — prompt-injection resistance for file-controlled
+strings (import/DLL/file names) before they reach the model.
