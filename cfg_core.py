@@ -18,6 +18,7 @@ Supported inputs:
 from __future__ import annotations
 
 import json
+import re
 import struct
 
 from capstone import (CS_ARCH_X86, CS_AC_READ, CS_AC_WRITE, CS_GRP_CALL,
@@ -38,6 +39,25 @@ _NORETURN_APIS = {
     "__std_terminate", "_invalid_parameter_noinfo_noreturn", "_cxxthrowexception",
     "longjmp", "_longjmp", "__report_gsfailure", "__report_rangecheckfailure",
 }
+
+# Import/symbol names are read from the binary's own tables, so a crafted file
+# controls them -- and those names are fed to the AI agent (list_functions,
+# get_function). A name that is not a plausible symbol (whitespace, newlines,
+# control characters, quoting -- the raw material of a forged instruction -- or an
+# absurd length) is escaped, truncated and wrapped, so it reaches the model as
+# inert, clearly-labelled data rather than as text it might obey. This is the
+# tool's own prompt-injection defense. See samples/evidence/06_prompt_injection.md.
+_PLAUSIBLE_SYMBOL = re.compile(r"\A[A-Za-z0-9_.$@?!-]{1,128}\Z")
+
+
+def _safe_symbol(name):
+    """Neutralize a file-controlled import/symbol name before it reaches the model."""
+    if _PLAUSIBLE_SYMBOL.match(name):
+        return name
+    shown = name.encode("unicode_escape").decode("ascii")
+    if len(shown) > 64:
+        shown = shown[:64] + "..."
+    return "<untrusted name: %s>" % shown
 
 
 _COMPLEX = object()  # marker: stack effect depends on state (see Analyzer._fixed_effect)
@@ -148,9 +168,10 @@ class Image:
 
     def __init__(self, bits=32):
         self.segments = []
-        self.imports = {}  # IAT slot address -> "dll!function"
+        self.imports = {}  # IAT slot address -> "dll!function" (PE)
+        self.reloc_names = {}  # call/jmp displacement VA -> "elf!symbol" (ELF objects)
         self.bits = bits
-        self.kind = "raw"  # raw, PE, PE32+, DOS MZ
+        self.kind = "raw"  # raw, PE, PE32+, DOS MZ, Intel HEX, ELF
 
     def add(self, base, data, executable=True):
         self.segments.append((base, bytes(data), executable))
@@ -169,6 +190,10 @@ class Image:
         """Raw bytes, a PE/PE32+ (needs pefile), or a 16-bit DOS MZ executable.
         `bits` sets the mode for raw bytes (default 32); executables set their own.
         Returns (image, default_entry_points)."""
+        if _looks_like_hex(data):
+            return cls._from_hex(data, bits)
+        if data[:4] == b"\x7fELF":
+            return cls._from_elf(data)
         if data[:2] == b"MZ":
             kind = _mz_kind(data)
             if kind == "PE":
@@ -212,7 +237,7 @@ class Image:
                 dll = dll[:-4]
             for imp in entry.imports:
                 fn = imp.name.decode(errors="replace") if imp.name else "ord%d" % imp.ordinal
-                img.imports[imp.address] = "%s!%s" % (dll, fn)
+                img.imports[imp.address] = "%s!%s" % (_safe_symbol(dll), _safe_symbol(fn))
         return img, [ib + pe.OPTIONAL_HEADER.AddressOfEntryPoint]
 
     @classmethod
@@ -231,6 +256,195 @@ class Image:
         img.kind = "DOS MZ"
         img.add(0, data[start:end], True)  # load module at linear 0, segment values as in the file
         return img, [(cs * 16 + ip) & 0xFFFFF]
+
+    @classmethod
+    def _from_hex(cls, data, bits=None):
+        """Intel HEX: ASCII records that carry their own load addresses. A container format,
+        not a CPU: `bits` still sets the x86 mode (default 32). Checksums are not verified;
+        structurally bad lines raise ValueError. Entry point = a type-03/05 start record if
+        present, else the lowest loaded address. Returns (image, [entry])."""
+        text = data.decode("ascii", "replace")
+        mem = {}       # linear address -> byte value
+        upper = 0      # current upper-address base, set by type-02/04 records
+        entry = None
+        for lineno, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line:
+                continue
+            if not line.startswith(":"):
+                raise ValueError("Intel HEX line %d does not start with ':'" % lineno)
+            try:
+                rec = bytes.fromhex(line[1:])
+            except ValueError:
+                raise ValueError("Intel HEX line %d has non-hex characters" % lineno)
+            if len(rec) < 5:  # count + addr(2) + type + checksum
+                raise ValueError("Intel HEX line %d is too short" % lineno)
+            count, addr, rtype = rec[0], (rec[1] << 8) | rec[2], rec[3]
+            payload = rec[4:4 + count]  # rec[4 + count] is the checksum byte, ignored
+            if len(payload) != count:
+                raise ValueError("Intel HEX line %d: says %d data bytes but has %d"
+                                 % (lineno, count, len(payload)))
+            if rtype == 0x00:      # data
+                for i, b in enumerate(payload):
+                    mem[upper + addr + i] = b
+            elif rtype == 0x01:    # end of file
+                break
+            elif rtype == 0x02:    # extended segment address: base = value << 4
+                upper = ((payload[0] << 8) | payload[1]) << 4
+            elif rtype == 0x04:    # extended linear address: base = value << 16
+                upper = ((payload[0] << 8) | payload[1]) << 16
+            elif rtype == 0x05:    # start linear address (EIP)
+                entry = int.from_bytes(payload, "big")
+            elif rtype == 0x03:    # start segment address (CS:IP)
+                entry = ((payload[0] << 8 | payload[1]) * 16 + (payload[2] << 8 | payload[3])) & 0xFFFFF
+            # any other record type: ignore
+        if not mem:
+            raise ValueError("Intel HEX file has no data records")
+        img = cls(bits or 32)
+        img.kind = "Intel HEX"
+        for seg_base, seg_bytes in _coalesce_runs(mem):
+            img.add(seg_base, seg_bytes, True)
+        return img, [entry if entry is not None else min(mem)]
+
+    @classmethod
+    def _from_elf(cls, data, base=0x1000):
+        """32-bit x86 ELF (SYSV). Handles relocatable objects (.o) and simple
+        executables. Like a PE, it is a container, not a new CPU: the code is still
+        Intel x86. External calls in an object are direct `call rel32` with a
+        relocation on the displacement that names the symbol (strcpy, system, ...);
+        those names are recovered into img.reloc_names so call_name() resolves them.
+        Returns (image, entry_points)."""
+        if len(data) < 52 or data[:4] != b"\x7fELF":
+            raise ValueError("not an ELF file")
+        ei_class, ei_data = data[4], data[5]
+        if ei_class != 1:
+            raise ValueError("only 32-bit ELF is supported (this one is 64-bit); "
+                             "extract the x86 code and analyze it as raw bytes")
+        if ei_data != 1:
+            raise ValueError("only little-endian ELF is supported")
+        machine = struct.unpack_from("<H", data, 18)[0]
+        if machine != 3:  # EM_386
+            arch = {62: "x86-64", 40: "ARM", 183: "AArch64", 243: "RISC-V", 8: "MIPS"}
+            raise ValueError("only 32-bit x86 ELF is supported; this one is for %s "
+                             "(e_machine=%d)" % (arch.get(machine, "another CPU"), machine))
+        e_shoff, = struct.unpack_from("<I", data, 32)
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<3H", data, 46)
+        if e_shoff == 0 or e_shnum == 0:
+            raise ValueError("ELF file has no section headers to analyze")
+
+        # --- parse section headers -------------------------------------------
+        secs = []  # list of dicts, index-aligned with the section table
+        for n in range(e_shnum):
+            off = e_shoff + n * e_shentsize
+            (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+             sh_link, sh_info, _align, sh_entsize) = struct.unpack_from("<10I", data, off)
+            secs.append(dict(name_off=sh_name, type=sh_type, flags=sh_flags, addr=sh_addr,
+                             offset=sh_offset, size=sh_size, link=sh_link, info=sh_info,
+                             entsize=sh_entsize))
+
+        def sec_bytes(s):
+            return data[s["offset"]:s["offset"] + s["size"]] if s["type"] != 8 else b""  # 8 = NOBITS
+
+        def cstr(blob, pos):
+            end = blob.find(b"\x00", pos)
+            return blob[pos:end if end >= 0 else len(blob)].decode("ascii", "replace")
+
+        shstr = sec_bytes(secs[e_shstrndx]) if e_shstrndx < len(secs) else b""
+        for s in secs:
+            s["name"] = cstr(shstr, s["name_off"])
+
+        img = cls(32)
+        img.kind = "ELF (i386 object)"
+
+        # --- load allocatable sections into mutable buffers ------------------
+        # Objects have sh_addr == 0, so assign non-overlapping bases ourselves and
+        # remember each section's load base so relocations land in the right place.
+        loaded = {}  # section index -> dict(base, buf: bytearray, exec)
+        cursor = base
+        for idx, s in enumerate(secs):
+            if not (s["flags"] & 0x2) or s["size"] == 0:  # SHF_ALLOC
+                continue
+            seg_base = s["addr"] if s["addr"] else (cursor + 15) & ~15
+            buf = bytearray(s["size"]) if s["type"] == 8 else bytearray(sec_bytes(s))  # 8 = .bss
+            loaded[idx] = dict(base=seg_base, buf=buf, exec=bool(s["flags"] & 0x4))
+            cursor = max(cursor, seg_base + s["size"])
+
+        # --- symbols ----------------------------------------------------------
+        def read_syms(symtab_idx):
+            st = secs[symtab_idx]
+            strtab = sec_bytes(secs[st["link"]])
+            blob, out = sec_bytes(st), []
+            for p in range(0, len(blob) - 15, 16):
+                st_name, st_value, _sz, st_info, _other, st_shndx = \
+                    struct.unpack_from("<III BBH", blob, p)
+                out.append(dict(name=cstr(strtab, st_name), value=st_value,
+                                info=st_info, shndx=st_shndx))
+            return out
+
+        # --- relocations ------------------------------------------------------
+        # Act like a linker: patch displacements for symbols defined *inside* this
+        # object (so intra-object calls become real edges), and record the names of
+        # *undefined* symbols (strcpy, system, ...) as imports for call_name().
+        for s in secs:
+            if s["type"] != 9 or s["info"] not in loaded:  # 9 = SHT_REL (i386 uses REL)
+                continue
+            tgt, syms, blob = loaded[s["info"]], read_syms(s["link"]), sec_bytes(s)
+            for p in range(0, len(blob) - 7, 8):
+                r_offset, r_info = struct.unpack_from("<II", blob, p)
+                rtype, symidx = r_info & 0xff, r_info >> 8
+                if rtype not in (1, 2, 4) or symidx >= len(syms):  # R_386_32/PC32/PLT32
+                    continue
+                if r_offset + 4 > len(tgt["buf"]):
+                    continue
+                sym = syms[symidx]
+                P = tgt["base"] + r_offset                       # VA of the displacement
+                A = int.from_bytes(tgt["buf"][r_offset:r_offset + 4], "little", signed=True)
+                if sym["shndx"] in loaded:                        # defined here: resolve it
+                    S = loaded[sym["shndx"]]["base"] + sym["value"]
+                    val = (S + A) if rtype == 1 else (S + A - P)  # abs vs PC-relative
+                    tgt["buf"][r_offset:r_offset + 4] = (val & 0xFFFFFFFF).to_bytes(4, "little")
+                elif sym["shndx"] == 0 and rtype in (2, 4) and sym["name"]:  # undefined call
+                    img.reloc_names[P] = "elf!" + _safe_symbol(sym["name"])
+
+        for idx in sorted(loaded):
+            seg = loaded[idx]
+            img.add(seg["base"], bytes(seg["buf"]), seg["exec"])
+        if not img.segments:
+            raise ValueError("ELF file has no loadable (allocatable) sections")
+
+        # --- entry points: every function defined in a loaded section ---------
+        entries = []
+        for idx, s in enumerate(secs):
+            if s["type"] != 2:  # SHT_SYMTAB
+                continue
+            for sym in read_syms(idx):
+                if (sym["info"] & 0xf) == 2 and sym["shndx"] in loaded:  # STT_FUNC, defined
+                    entries.append(loaded[sym["shndx"]]["base"] + sym["value"])
+        if not entries:  # no function symbols: fall back to the first executable segment
+            entries = [b for b, _d, x in img.segments if x][:1] or [img.segments[0][0]]
+        return img, sorted(dict.fromkeys(entries))
+
+
+def _looks_like_hex(data):
+    """True if data looks like an ASCII Intel HEX file: first non-blank content is a ':'
+    record whose body is an even-length run of at least 10 hex digits."""
+    s = data.lstrip()
+    if s[:1] != b":":
+        return False
+    first = s[1:].split(b"\n", 1)[0].strip()
+    return len(first) >= 10 and len(first) % 2 == 0 and all(
+        c in b"0123456789abcdefABCDEF" for c in first)
+
+
+def _coalesce_runs(mem):
+    """Group a {address: byte} map into (base, bytes) runs of contiguous addresses."""
+    runs = []
+    for addr in sorted(mem):
+        if runs and addr == runs[-1][0] + len(runs[-1][1]):
+            runs[-1][1].append(mem[addr])
+        else:
+            runs.append([addr, bytearray([mem[addr]])])
+    return [(base, bytes(buf)) for base, buf in runs]
 
 
 def _mz_kind(data):
@@ -474,7 +688,8 @@ class Analyzer:
                 for a in self.collect(f):
                     covered.add(a)
                     i = self.insn(a)
-                    if i.group(CS_GRP_CALL) and self.getpc_target(a) is None:
+                    if (i.group(CS_GRP_CALL) and self.getpc_target(a) is None
+                            and self.call_name(a) is None):
                         t = self.direct_target(i)
                         if t is not None and self.insn(t) is not None:
                             work.append(t)
@@ -549,6 +764,11 @@ class Analyzer:
         if slot is not None:
             return self.img.imports[slot]
         if op.type == CS_OP_IMM:
+            # ELF relocatable object: the call's rel32 displacement (the last 4 bytes
+            # of the instruction) carries a relocation naming the external symbol.
+            name = self.img.reloc_names.get(ea + i.size - 4)
+            if name is not None:
+                return name
             tea = self.direct_target(i)
             t = self.insn(tea) if tea is not None else None
             if t is not None and t.mnemonic == "jmp" and t.operands:
